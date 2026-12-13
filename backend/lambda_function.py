@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -369,6 +370,25 @@ def _body(event):
     return data
 
 
+# ---------- CR code (only the CR can publish) ----------
+# Set CR_CODE in Lambda > Configuration > Environment variables.
+# If CR_CODE is not set, nobody can publish (safe default).
+CR_CODE = os.environ.get("CR_CODE", "").strip()
+
+
+def _cr_ok(event, body=None):
+    """True only if the request has the right CR code (in the body or the Authorization header)."""
+    if not CR_CODE:
+        return False
+    given = str((body or {}).get("crCode") or "").strip()
+    if not given:
+        given = str((event.get("headers") or {}).get("authorization") or "").replace("Bearer ", "", 1).strip()
+    return hmac.compare_digest(given.encode(), CR_CODE.encode())
+
+
+WRONG_CODE = {"error": "Wrong CR code. Only the CR can publish."}
+
+
 def _save_new(data):
     """Save a notice unless it already exists. Returns (item, is_new)."""
     key = f"{re.sub(r'[^a-z0-9]', '', data['title'].lower()) or data['title']}|{data['deadline']}|{data['venue'].lower()}|{data.get('targetGroup', '').lower()}"
@@ -429,6 +449,8 @@ def lambda_handler(event, context):
             return _response(200, {"notices": items, "count": len(items)})
 
         if method == "POST" and path == "/notices/seed":
+            if not _cr_ok(event):
+                return _response(401, WRONG_CODE)
             return _response(200, {"added": _seed()})
 
         if method == "POST" and path == "/notices/parse":
@@ -440,6 +462,8 @@ def lambda_handler(event, context):
 
         if method == "POST" and path == "/notices/approve":
             body = _body(event)
+            if not _cr_ok(event, body):
+                return _response(401, WRONG_CODE)
             data = _clean(body)
             if not body.get("title") or not data["deadline"]:
                 return _response(400, {"error": "title and a valid deadline are required."})
@@ -481,6 +505,8 @@ def lambda_handler(event, context):
         # Step 2: the user checks and approves, then it is saved.
         if method == "POST" and path == "/notices":
             body = _body(event)
+            if not _cr_ok(event, body):
+                return _response(401, WRONG_CODE)
             if not body.get("title") or not body.get("deadline"):
                 return _response(400, {"error": "title and deadline are required."})
             data = _clean(body)
@@ -493,6 +519,8 @@ def lambda_handler(event, context):
 
         match = re.fullmatch(r"/notices/([\w-]+)", path)
         if match and method in ("PATCH", "DELETE"):
+            if not _cr_ok(event, _body(event) if method == "PATCH" else None):
+                return _response(401, WRONG_CODE)
             item = next((n for n in db_list() if n.get("id") == match[1]), None)
             if not item:
                 return _response(404, {"error": "Notice not found"})
