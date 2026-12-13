@@ -1,0 +1,39 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    font-family: 'Plus Jakarta Sans', Inter, system-ui, -apple-system, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: #f3f6fc;
+    background-image:
+      radial-gradient(at 10% 0%, rgba(79, 70, 229, 0.1) 0px, transparent 42%),
+      radial-gradient(at 90% 4%, rgba(14, 165, 233, 0.09) 0px, transparent 38%),
+      radial-gradient(rgba(15, 23, 42, 0.055) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 24px 24px;
+    min-height: 100vh;
+  }
+}
+
+.radar-sweep-cone {
+  background: conic-gradient(
+    from 0deg,
+    rgba(56, 189, 248, 0.55) 0deg,
+    rgba(99, 102, 241, 0.22) 55deg,
+    transparent 95deg,
+    transparent 360deg
+  );
+}
+
+.dark-radar-grid {
+  background-image:
+    radial-gradient(circle at 18% 20%, rgba(99, 102, 241, 0.28), transparent 45%),
+    radial-gradient(circle at 84% 10%, rgba(56, 189, 248, 0.2), transparent 40%),
+    linear-gradient(to right, rgba(148, 163, 184, 0.07) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.07) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 28px 28px, 28px 28px;
+}

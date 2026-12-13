@@ -208,6 +208,7 @@ def extract_rule_based(raw_text):
 
 def _clean(data):
     n = {f: str(data.get(f) or "").strip() for f in FIELDS}
+    n["venue"] = n["venue"] or str(data.get("roomVenue") or "").strip()
     n["title"] = n["title"] or "Campus Notice"
     if n["category"] not in CATEGORIES:
         n["category"] = "Other"
@@ -240,6 +241,111 @@ def extract_notice(raw_text, image_b64=None, image_mime=None):
     return _clean(extract_rule_based(raw_text)), "rule-based"
 
 
+# ---------- Shapes used by the web page ----------
+VENUE = (r"(?:(?:room|lab|lt|hall)[\s-]*(?:no\.?\s*)?[a-z]?-?\d+[a-z]?|seminar hall(?:\s+[a-z0-9]\b)?|"
+         r"auditorium(?:\s+(?:hall|annex))?(?:\s+\d+)?|innovation bay|lecture theatre\s+[a-z0-9-]+)")
+CLOCK = r"\b\d{1,2}(?::\d{2})?\s*[ap]\.?m\b"
+
+
+def _when(value):
+    """Return a date-time as YYYY-MM-DDTHH:MM in IST, or an empty string."""
+    try:
+        d = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if d.tzinfo:
+        d = d.astimezone(IST)
+    return d.strftime("%Y-%m-%dT%H:%M")
+
+
+def _details(value):
+    value = value if isinstance(value, dict) else {}
+    return {"roomVenue": str(value.get("roomVenue") or "").strip(), "deadline": _when(value.get("deadline"))}
+
+
+def _to_page(raw_text, data):
+    """Add the fields the web page needs, including old vs new details for changes."""
+    text = raw_text or ""
+    group = re.search(r"\b(?:CSE|IT|ECE|EEE)[\s-]?[1-8][A-Z]?\b|\b(?:Robotics Club|AI/ML Society|Placement Cell|Exam Cell|Coding Club)\b", text, re.I)
+    target = group[0] if group else data["targetGroup"]
+    venues = [v.strip() for v in re.findall(VENUE, text, re.I)]
+    changed = bool(re.search(r"\b(rescheduled|postponed|preponed|shifted|moved|relocated|changed|updated|revised|extended)\b", text, re.I))
+    deadline = data["deadline"]
+    days = re.search(r"\b(\d{1,2})\s+days?\s+(?:from now|later)\b", text, re.I)
+    times = []
+    for m in re.finditer(r"\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*([ap])\.?m\b", text, re.I):
+        times.append(f"{int(m[1]) % 12 + (12 if m[3].lower() == 'p' else 0):02d}:{int(m[2] or 0):02d}")
+    if days:
+        day = (datetime.now(IST) + timedelta(days=int(days[1]))).strftime("%Y-%m-%d")
+        deadline = f"{day}T{times[-1] if times else '23:59'}"
+    old = {"roomVenue": "", "deadline": ""}
+    venue = venues[0] if venues else data["venue"]
+    if changed:
+        if len(venues) > 1:
+            old["roomVenue"], venue = venues[0], venues[-1]
+        if len(times) > 1 and deadline:
+            old["deadline"] = f"{deadline[:10]}T{times[0]}"
+            deadline = f"{deadline[:10]}T{times[-1]}"
+    changed = changed and bool(old["roomVenue"] or old["deadline"])
+    title = re.sub(r"(?i)^(?:urgent\s+update(?:\s+for[^:]+)?|urgent|notice|alert|update)\s*:\s*", "", data["title"])
+    return {"title": title, "summary": data["summary"], "deadline": deadline,
+            "roomVenue": venue, "targetGroup": target,
+            "isChangeAlert": changed, "oldDetails": old,
+            "newDetails": {"roomVenue": venue, "deadline": deadline} if changed else {"roomVenue": "", "deadline": ""}}
+
+
+# ---------- Email reminders (EventBridge Scheduler + SES) ----------
+# Set REMINDER_EMAIL in Lambda > Configuration > Environment variables.
+REMINDER_EMAIL = os.environ.get("REMINDER_EMAIL", "").strip()
+
+
+def schedule_reminder(item, context):
+    """Book a one-time reminder. Returns True only if AWS accepted it."""
+    if not REMINDER_EMAIL or context is None:
+        return False
+    try:
+        now = datetime.now(IST)
+        deadline = datetime.fromisoformat(item["deadline"]).replace(tzinfo=IST)
+        if deadline <= now:
+            return False
+        # One day before the deadline; if that has passed, two minutes from now.
+        send_at = max(deadline - timedelta(days=1), now + timedelta(minutes=2))
+        account = context.invoked_function_arn.split(":")[4]
+        boto3.client("scheduler").create_schedule(
+            Name=f"nr-{item['id']}",
+            ScheduleExpression=f"at({send_at:%Y-%m-%dT%H:%M:%S})",
+            ScheduleExpressionTimezone="Asia/Kolkata",
+            FlexibleTimeWindow={"Mode": "OFF"},
+            ActionAfterCompletion="DELETE",
+            Target={
+                "Arn": context.invoked_function_arn,
+                "RoleArn": f"arn:aws:iam::{account}:role/notice-radar-scheduler",
+                "Input": json.dumps({"reminderId": item["id"]}),
+            },
+        )
+        return True
+    except Exception as e:
+        print(f"schedule failed: {type(e).__name__}: {e}")
+        return False
+
+
+def send_reminder(notice_id):
+    """Called by EventBridge Scheduler at the reminder time."""
+    item = next((n for n in db_list() if n.get("id") == notice_id), None)
+    if not item:
+        return {"sent": False}
+    text = (f"{item['title']}\n\nGroup: {item.get('targetGroup', '')}\n"
+            f"Deadline: {item['deadline'].replace('T', ' ')} IST\n"
+            f"Venue: {item.get('venue', '')}\n\n{item.get('summary', '')}")
+    boto3.client("sesv2").send_email(
+        FromEmailAddress=REMINDER_EMAIL,
+        Destination={"ToAddresses": [REMINDER_EMAIL]},
+        Content={"Simple": {"Subject": {"Data": f"Reminder: {item['title']}"},
+                            "Body": {"Text": {"Data": text}}}},
+    )
+    return {"sent": True}
+
+
 # ---------- HTTP helpers ----------
 def _response(status, body):
     headers = {"Content-Type": "application/json"}
@@ -249,7 +355,8 @@ def _response(status, body):
             "Access-Control-Allow-Headers": "Content-Type, Authorization",
             "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
         })
-    return {"statusCode": status, "headers": headers, "body": json.dumps(body, default=str)}
+    return {"statusCode": status, "headers": headers,
+            "body": json.dumps(body, default=lambda v: int(v) if hasattr(v, "as_tuple") else str(v))}
 
 
 def _body(event):
@@ -264,7 +371,7 @@ def _body(event):
 
 def _save_new(data):
     """Save a notice unless it already exists. Returns (item, is_new)."""
-    key = f"{re.sub(r'[^a-z0-9]', '', data['title'].lower()) or data['title']}|{data['deadline'][:10]}"
+    key = f"{re.sub(r'[^a-z0-9]', '', data['title'].lower()) or data['title']}|{data['deadline']}|{data['venue'].lower()}|{data.get('targetGroup', '').lower()}"
     fingerprint = hashlib.sha256(key.encode()).hexdigest()[:16]
     for item in db_list():
         if item.get("fingerprint") == fingerprint:
@@ -291,6 +398,9 @@ def _seed():
 
 # ---------- Lambda handler ----------
 def lambda_handler(event, context):
+    if event.get("reminderId"):  # sent by EventBridge Scheduler, not by the web page
+        return send_reminder(event["reminderId"])
+
     method = (event.get("requestContext", {}).get("http", {}).get("method")
               or event.get("httpMethod") or "GET").upper()
     path = (event.get("rawPath") or event.get("path") or "/").rstrip("/") or "/"
@@ -320,6 +430,43 @@ def lambda_handler(event, context):
 
         if method == "POST" and path == "/notices/seed":
             return _response(200, {"added": _seed()})
+
+        if method == "POST" and path == "/notices/parse":
+            raw_text = str(_body(event).get("rawText") or "").strip()[:3000]
+            if not raw_text:
+                return _response(400, {"error": "Send rawText."})
+            data, parser = extract_notice(raw_text)
+            return _response(200, {"parsed": _to_page(raw_text, data), "parser": parser})
+
+        if method == "POST" and path == "/notices/approve":
+            body = _body(event)
+            data = _clean(body)
+            if not body.get("title") or not data["deadline"]:
+                return _response(400, {"error": "title and a valid deadline are required."})
+            data.update({"roomVenue": data["venue"], "isChangeAlert": bool(body.get("isChangeAlert")),
+                         "oldDetails": _details(body.get("oldDetails")),
+                         "newDetails": _details(body.get("newDetails")),
+                         "seenBy": [], "seenCount": 0, "reminderScheduled": False})
+            item, is_new = _save_new(data)
+            if not is_new:
+                return _response(409, {"error": "This notice is already published."})
+            if schedule_reminder(item, context):
+                item["reminderScheduled"] = True
+                db_put(item)
+            return _response(201, {"notice": item})
+
+        seen = re.fullmatch(r"/notices/([\w-]+)/seen", path)
+        if seen and method == "POST":
+            item = next((n for n in db_list() if n.get("id") == seen[1]), None)
+            if not item:
+                return _response(404, {"error": "Notice not found"})
+            viewer = str(_body(event).get("viewer") or "Student").strip()[:40]
+            names = list(item.get("seenBy") or [])
+            if viewer not in names:
+                names.append(viewer)
+            item["seenBy"], item["seenCount"] = names, len(names)
+            db_put(item)
+            return _response(200, {"notice": {"id": item["id"], "seenBy": names, "seenCount": len(names)}})
 
         # Step 1: AI reads the notice. Nothing is saved yet.
         if method == "POST" and path == "/notices/extract":
