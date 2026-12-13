@@ -434,7 +434,13 @@ async function requestJson(path, options = {}) {
 
   if (!response.ok) {
     const errorText = await response.text().catch(() => '');
-    throw new Error(errorText || `API request failed (${response.status})`);
+    let message = errorText;
+    try {
+      message = JSON.parse(errorText).error || errorText;
+    } catch {
+      // not JSON, keep the plain text
+    }
+    throw new Error(message || `API request failed (${response.status})`);
   }
 
   return response.json();
@@ -520,6 +526,7 @@ export async function approveNotice(noticePayload) {
         }
       : { roomVenue: '', deadline: '' },
     rawText: (noticePayload.rawText || '').trim(),
+    crCode: (noticePayload.crCode || '').trim(),
   };
 
   if (USE_MOCK_DATA) {

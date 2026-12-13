@@ -50,6 +50,7 @@ export default function AdminPostTab({ availableGroups, onNoticePublished, onVie
   const [isPublishing, setIsPublishing] = useState(false);
   const [aiPopulated, setAiPopulated] = useState(false);
   const [error, setError] = useState('');
+  const [crCode, setCrCode] = useState('');
   const [publishedNotice, setPublishedNotice] = useState(null);
 
   const groupOptions = useMemo(() => {
@@ -179,11 +180,17 @@ export default function AdminPostTab({ availableGroups, onNoticePublished, onVie
       return;
     }
 
+    if (!crCode.trim()) {
+      setError('Enter the CR code. Only the CR can publish.');
+      return;
+    }
+
     setIsPublishing(true);
     try {
       const created = await approveNotice({
         ...form,
         rawText,
+        crCode,
       });
       setPublishedNotice(created);
       onNoticePublished?.(created);
@@ -689,6 +696,24 @@ export default function AdminPostTab({ availableGroups, onNoticePublished, onVie
                     </div>
                   </div>
                 )}
+              </div>
+
+              <div className="border-t border-slate-100 pt-4">
+                <label
+                  htmlFor="cr-code"
+                  className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500"
+                >
+                  CR code (only the CR can publish)
+                </label>
+                <input
+                  id="cr-code"
+                  type="password"
+                  value={crCode}
+                  onChange={(e) => setCrCode(e.target.value)}
+                  autoComplete="off"
+                  placeholder="Enter CR code"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold text-slate-900 focus:border-emerald-500 focus:outline-none sm:max-w-xs"
+                />
               </div>
 
               <div className="flex flex-col gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center sm:justify-between">
